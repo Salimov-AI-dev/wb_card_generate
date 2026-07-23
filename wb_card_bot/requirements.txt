@@ -1,0 +1,7 @@
+aiogram>=3.7,<4.0
+aiosqlite>=0.20
+httpx[socks]>=0.27
+Pillow>=10.3
+python-dotenv>=1.0
+aiohttp_socks>=0.9
+huggingface_hub>=0.27

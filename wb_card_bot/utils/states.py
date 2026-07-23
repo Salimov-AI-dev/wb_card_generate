@@ -1,0 +1,20 @@
+"""FSM-состояния, используемые в хендлерах."""
+from aiogram.fsm.state import State, StatesGroup
+
+
+class GenerationStates(StatesGroup):
+    waiting_marketplace = State()
+    waiting_slide_count = State()
+    waiting_custom_slide_count = State()
+
+
+class EditStates(StatesGroup):
+    waiting_description_edit = State()
+    waiting_slide_text_edit = State()
+
+
+class AdminStates(StatesGroup):
+    waiting_price_value = State()
+    waiting_referral_bonus_value = State()
+    waiting_welcome_text = State()
+    waiting_user_search = State()
