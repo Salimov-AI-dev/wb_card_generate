@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
 import config
+from services import font_catalog
 
 logger = logging.getLogger(__name__)
 
@@ -27,21 +29,26 @@ FONT_SIZES = {
 }
 MIN_FONT_SIZE = 22
 
-# Файлы Montserrat, как указано в ТЗ (кладутся в FONTS_PATH или ./fonts)
-MONTSERRAT_FILES = {
-    "bold": "Montserrat-Bold.ttf",
-    "semibold": "Montserrat-SemiBold.ttf",
-    "regular": "Montserrat-Regular.ttf",
-    "medium": "Montserrat-Medium.ttf",
-}
+# ==================== Поиск файлов шрифтов ====================
+#
+# Шрифты кладутся в FONTS_PATH (или ./fonts) в подпапках по имени семейства -
+# именно так распаковывается zip-архив с Google Fonts, например:
+#   fonts/Montserrat/static/Montserrat-Bold.ttf
+#   fonts/Golos_Text/static/GolosText-SemiBold.ttf
+# Если у семейства нет отдельных статичных файлов на каждое начертание (как у
+# Nunito Sans - только variable-font), используется variable-font файл с выбором
+# начертания через named instance (Pillow: set_variation_by_name).
+# Список семейств и их соответствие категориям товара - см. services/font_catalog.py.
 
-# ВАЖНО: пакет "fonts-montserrat" из исходного ТЗ не существует в стандартных
-# репозиториях Debian/Ubuntu, поэтому его нет в Dockerfile. Если реальные файлы
-# Montserrat-*.ttf лежат в FONTS_PATH/./fonts - используются они (см. README,
-# как их туда добавить). Если нет - надёжный fallback на DejaVu Sans (пакет
-# fonts-dejavu-core, который в Dockerfile ставится через apt и гарантированно
-# существует), у него полная поддержка кириллицы. Самый последний fallback -
-# встроенный шрифт Pillow без поддержки кириллицы (с предупреждением в лог).
+WEIGHT_FALLBACK_ORDER = {
+    "bold": ["bold", "semibold", "medium", "regular"],
+    "semibold": ["semibold", "medium", "bold", "regular"],
+    "medium": ["medium", "regular", "semibold", "bold"],
+    "regular": ["regular", "medium", "semibold", "bold"],
+}
+WEIGHT_TO_INSTANCE_NAME = {"bold": "Bold", "semibold": "SemiBold", "medium": "Medium", "regular": "Regular"}
+
+# Fallback, если запрошенное семейство не нашлось на диске вообще.
 DEJAVU_FILES = {
     "bold": "DejaVuSans-Bold.ttf",
     "semibold": "DejaVuSans-Bold.ttf",
@@ -54,56 +61,144 @@ DEJAVU_SEARCH_DIRS = [
     "/usr/share/fonts/truetype/DejaVuSans",
 ]
 
-_font_cache: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
-_warned_fallback = False
+_font_cache: dict[tuple[str, str, int], ImageFont.ImageFont] = {}
+_family_dirs_cache: dict[str, Path] | None = None
+_warned_families: set[str] = set()
 _warned_no_font = False
 
 
-def _find_font_path(weight: str) -> str | None:
-    search_dirs = [config.FONTS_PATH, str(Path(__file__).resolve().parent.parent / "fonts")]
-    for directory in search_dirs:
-        candidate = Path(directory) / MONTSERRAT_FILES[weight]
-        if candidate.is_file():
-            return str(candidate)
+def _normalize(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
 
-    global _warned_fallback
-    for directory in DEJAVU_SEARCH_DIRS:
-        candidate = Path(directory) / DEJAVU_FILES[weight]
-        if candidate.is_file():
-            if not _warned_fallback:
-                logger.warning(
-                    "Montserrat не найден в %s - использую DejaVu Sans как fallback "
-                    "(положи Montserrat-*.ttf в FONTS_PATH для фирменной типографики).",
-                    search_dirs,
+
+def _weight_token(stem: str) -> str:
+    """'Montserrat-SemiBold' -> 'semibold'; 'Inter_18pt-Bold' -> 'bold'."""
+    return stem.rsplit("-", 1)[-1].lower()
+
+
+def _font_search_roots() -> list[str]:
+    return [config.FONTS_PATH, str(Path(__file__).resolve().parent.parent / "fonts")]
+
+
+def _list_family_dirs() -> dict[str, Path]:
+    """{нормализованное_имя_папки: путь} для всех подпапок в FONTS_PATH (кэшируется)."""
+    global _family_dirs_cache
+    if _family_dirs_cache is not None:
+        return _family_dirs_cache
+
+    result: dict[str, Path] = {}
+    for root in _font_search_roots():
+        p = Path(root)
+        if not p.is_dir():
+            continue
+        for child in p.iterdir():
+            if child.is_dir():
+                result.setdefault(_normalize(child.name), child)
+    _family_dirs_cache = result
+    return result
+
+
+def _resolve_family_font(folder_key: str, weight: str) -> tuple[str, str | None] | None:
+    """
+    Ищет файл шрифта для семейства/начертания.
+    Возвращает (путь, instance_name) - instance_name задан только для variable-font
+    файлов (нужно вызвать font.set_variation_by_name(instance_name)).
+    None - семейство не найдено на диске вообще.
+    """
+    family_dir = _list_family_dirs().get(folder_key)
+
+    if family_dir is not None:
+        ttfs = list(family_dir.rglob("*.ttf")) + list(family_dir.rglob("*.otf"))
+    else:
+        # Плоская раскладка (файлы лежат прямо в fonts/, без подпапок) - ищем по префиксу имени
+        ttfs = []
+        for root in _font_search_roots():
+            p = Path(root)
+            if p.is_dir():
+                ttfs.extend(
+                    f for f in p.iterdir()
+                    if f.is_file() and f.suffix.lower() in (".ttf", ".otf") and _normalize(f.stem).startswith(folder_key)
                 )
-                _warned_fallback = True
-            return str(candidate)
+
+    if not ttfs:
+        return None
+
+    non_italic = [f for f in ttfs if "italic" not in _normalize(f.stem)]
+    if not non_italic:
+        non_italic = ttfs  # курсив лучше, чем совсем ничего
+
+    variable = [f for f in non_italic if "variablefont" in _normalize(f.stem)]
+    static = [f for f in non_italic if f not in variable]
+
+    for weight_kw in WEIGHT_FALLBACK_ORDER.get(weight, [weight]):
+        for f in static:
+            if _weight_token(f.stem) == weight_kw:
+                return str(f), None
+
+    if variable:
+        return str(variable[0]), WEIGHT_TO_INSTANCE_NAME.get(weight, "Regular")
+
+    if static:
+        return str(static[0]), None
 
     return None
 
 
-def get_font(weight: str, size: int) -> ImageFont.ImageFont:
-    key = (weight, size)
-    if key in _font_cache:
-        return _font_cache[key]
+def _find_dejavu(weight: str) -> str | None:
+    for directory in DEJAVU_SEARCH_DIRS:
+        candidate = Path(directory) / DEJAVU_FILES[weight]
+        if candidate.is_file():
+            return str(candidate)
+    return None
 
-    path = _find_font_path(weight)
-    if path:
-        font = ImageFont.truetype(path, size)
-    else:
-        global _warned_no_font
-        if not _warned_no_font:
-            logger.warning(
-                "Ни Montserrat, ни DejaVu Sans не найдены - использую стандартный шрифт Pillow "
-                "(кириллица может отображаться некорректно)."
-            )
-            _warned_no_font = True
+
+def get_font(family_key: str, weight: str, size: int) -> ImageFont.ImageFont:
+    cache_key = (family_key, weight, size)
+    if cache_key in _font_cache:
+        return _font_cache[cache_key]
+
+    entry = font_catalog.FONT_CATALOG.get(family_key) or font_catalog.FONT_CATALOG[font_catalog.DEFAULT_FONT_KEY]
+    font = None
+
+    resolved = _resolve_family_font(entry["folder_key"], weight)
+    if resolved:
+        path, instance_name = resolved
         try:
-            font = ImageFont.load_default(size=size)
-        except TypeError:
-            font = ImageFont.load_default()
+            font = ImageFont.truetype(path, size)
+            if instance_name:
+                try:
+                    font.set_variation_by_name(instance_name)
+                except Exception:
+                    pass  # используем начертание по умолчанию для этого variable-font
+        except Exception as e:
+            logger.warning("Не удалось загрузить файл шрифта %s: %s", path, e)
+            font = None
 
-    _font_cache[key] = font
+    if font is None:
+        if family_key not in _warned_families:
+            logger.warning(
+                "Шрифт «%s» не найден в FONTS_PATH (%s) - использую DejaVu Sans как fallback.",
+                entry["label"], _font_search_roots(),
+            )
+            _warned_families.add(family_key)
+
+        dejavu_path = _find_dejavu(weight)
+        if dejavu_path:
+            font = ImageFont.truetype(dejavu_path, size)
+        else:
+            global _warned_no_font
+            if not _warned_no_font:
+                logger.warning(
+                    "Ни один шрифт, ни DejaVu Sans не найдены - использую стандартный шрифт Pillow "
+                    "(кириллица может отображаться некорректно)."
+                )
+                _warned_no_font = True
+            try:
+                font = ImageFont.load_default(size=size)
+            except TypeError:
+                font = ImageFont.load_default()
+
+    _font_cache[cache_key] = font
     return font
 
 
@@ -120,12 +215,19 @@ DEFAULT_ACCENT = (230, 70, 60)
 
 
 def parse_accent_color(color_scheme: str) -> tuple[int, int, int]:
-    """Пытается вытащить акцентный RGB-цвет из текстового описания color_scheme."""
+    """Фоллбэк на случай, если у слайда не задан accent_color_hex: вытаскиваем цвет из текста color_scheme."""
     text = (color_scheme or "").lower()
     for key, rgb in RU_COLOR_MAP.items():
         if key in text:
             return rgb
     return DEFAULT_ACCENT
+
+
+def _readable_text_color(bg_rgb: tuple[int, int, int]) -> tuple[int, int, int]:
+    """Белый или тёмный текст поверх заливки bg_rgb - в зависимости от её яркости."""
+    r, g, b = bg_rgb
+    brightness = 0.299 * r + 0.587 * g + 0.114 * b
+    return (255, 255, 255) if brightness < 150 else (20, 20, 20)
 
 
 def sample_brightness(image: Image.Image, box: tuple[int, int, int, int]) -> float:
@@ -179,6 +281,7 @@ def _wrap_greedy(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont
 def fit_text(
     draw: ImageDraw.ImageDraw,
     text: str,
+    family_key: str,
     weight: str,
     start_size: int,
     max_width: int,
@@ -188,13 +291,13 @@ def fit_text(
     """Подбирает размер шрифта и переносит текст, пока не влезет в max_lines строк."""
     size = start_size
     while size >= min_size:
-        font = get_font(weight, size)
+        font = get_font(family_key, weight, size)
         lines = _wrap_greedy(draw, text, font, max_width)
         if len(lines) <= max_lines:
             return font, lines
         size -= 2
 
-    font = get_font(weight, min_size)
+    font = get_font(family_key, weight, min_size)
     lines = _wrap_greedy(draw, text, font, max_width)[:max_lines]
     if lines:
         last = lines[-1]
@@ -245,9 +348,10 @@ def draw_badge(
     text: str,
     font: ImageFont.ImageFont,
     bg_color: tuple,
-    text_color: tuple = (255, 255, 255),
+    text_color: tuple | None = None,
     corner: str = "top_right",
 ) -> None:
+    text_color = text_color or _readable_text_color(bg_color)
     cw, _ = canvas_size
     pad_x, pad_y = 12, 6
     w, h = _measure(draw, text, font)
@@ -270,9 +374,10 @@ def draw_cta_button(
     text: str,
     font: ImageFont.ImageFont,
     bg_color: tuple,
-    text_color: tuple = (255, 255, 255),
+    text_color: tuple | None = None,
     y_ratio: float = 0.90,
 ) -> None:
+    text_color = text_color or _readable_text_color(bg_color)
     cw, ch = canvas_size
     pad_x, pad_y = 20, 12
     w, h = _measure(draw, text, font)
@@ -321,16 +426,16 @@ MARGIN = 45
 CONTENT_WIDTH = config.CANVAS_WIDTH - 2 * MARGIN
 
 
-def _layout_hero(draw, canvas, cfg, colors, accent):
+def _layout_hero(draw, canvas, cfg, colors, accent, family_key):
     cw, ch = canvas.size
     top_box = (0, 0, cw, int(ch * 0.36))
     rc = colors_for_region(canvas, top_box)
 
     if cfg.get("badge"):
-        draw_badge(draw, canvas.size, cfg["badge"], get_font("bold", FONT_SIZES["badge"]), accent)
+        draw_badge(draw, canvas.size, cfg["badge"], get_font(family_key, "bold", FONT_SIZES["badge"]), accent)
 
     title_font, title_lines = fit_text(
-        draw, cfg["title"], "bold", FONT_SIZES["title_large"], CONTENT_WIDTH, max_lines=2
+        draw, cfg["title"], family_key, "bold", FONT_SIZES["title_large"], CONTENT_WIDTH, max_lines=2
     )
 
     y = int(ch * 0.07)
@@ -339,12 +444,12 @@ def _layout_hero(draw, canvas, cfg, colors, accent):
     if cfg.get("subtitle"):
         y += 14
         subtitle_font, subtitle_lines = fit_text(
-            draw, cfg["subtitle"], "semibold", FONT_SIZES["subtitle"], CONTENT_WIDTH, max_lines=3
+            draw, cfg["subtitle"], family_key, "semibold", FONT_SIZES["subtitle"], CONTENT_WIDTH, max_lines=3
         )
         draw_text_block(draw, (MARGIN, y), subtitle_lines, subtitle_font, rc["text_color"], rc["stroke_color"])
 
 
-def _layout_specs(draw, canvas, cfg, colors, accent):
+def _layout_specs(draw, canvas, cfg, colors, accent, family_key):
     cw, ch = canvas.size
     # Товар размещён слева (см. product_placement="left" в slide_builder) - текст в правой колонке
     col_x = int(cw * 0.44)
@@ -353,73 +458,75 @@ def _layout_specs(draw, canvas, cfg, colors, accent):
     rc = colors_for_region(canvas, box)
 
     y = box[1]
-    title_font, title_lines = fit_text(draw, cfg["title"], "bold", FONT_SIZES["title_medium"], col_width, 2)
+    title_font, title_lines = fit_text(draw, cfg["title"], family_key, "bold", FONT_SIZES["title_medium"], col_width, 2)
     y += draw_text_block(draw, (col_x, y), title_lines, title_font, rc["text_color"], rc["stroke_color"], stroke_width=3)
     y += 20
 
-    body_font = get_font("medium", FONT_SIZES["bullet"])
+    body_font = get_font(family_key, "medium", FONT_SIZES["bullet"])
     for item in cfg.get("items", []):
         lines = _wrap_greedy(draw, item, body_font, col_width)[:2]
         y += draw_text_block(draw, (col_x, y), lines, body_font, rc["text_color"], rc["stroke_color"], stroke_width=2)
         y += 10
 
 
-def _layout_benefits(draw, canvas, cfg, colors, accent):
+def _layout_benefits(draw, canvas, cfg, colors, accent, family_key):
     cw, ch = canvas.size
     box = (MARGIN, int(ch * 0.05), cw - MARGIN, int(ch * 0.62))
     rc = colors_for_region(canvas, box)
 
     y = box[1]
-    title_font, title_lines = fit_text(draw, cfg["title"], "bold", FONT_SIZES["title_medium"], CONTENT_WIDTH, 2)
+    title_font, title_lines = fit_text(draw, cfg["title"], family_key, "bold", FONT_SIZES["title_medium"], CONTENT_WIDTH, 2)
     y += draw_text_block(draw, (MARGIN, y), title_lines, title_font, rc["text_color"], rc["stroke_color"], stroke_width=3)
     y += 22
 
-    bullet_font = get_font("medium", FONT_SIZES["bullet"])
+    bullet_font = get_font(family_key, "medium", FONT_SIZES["bullet"])
     draw_bullets(
         draw, cfg.get("items", []), (MARGIN, y), bullet_font, rc["text_color"], accent, CONTENT_WIDTH, rc["stroke_color"]
     )
 
 
-def _layout_use_case(draw, canvas, cfg, colors, accent):
+def _layout_use_case(draw, canvas, cfg, colors, accent, family_key):
     cw, ch = canvas.size
     box = (MARGIN, int(ch * 0.58), cw - MARGIN, ch - 30)
     rc = colors_for_region(canvas, box)
 
     y = box[1]
-    title_font, title_lines = fit_text(draw, cfg["title"], "bold", FONT_SIZES["title_medium"], CONTENT_WIDTH, 2)
+    title_font, title_lines = fit_text(draw, cfg["title"], family_key, "bold", FONT_SIZES["title_medium"], CONTENT_WIDTH, 2)
     y += draw_text_block(draw, (MARGIN, y), title_lines, title_font, rc["text_color"], rc["stroke_color"], stroke_width=3)
     y += 16
 
-    body_font = get_font("regular", FONT_SIZES["body"])
-    _, body_lines = fit_text(draw, cfg.get("text", ""), "regular", FONT_SIZES["body"], CONTENT_WIDTH, 4)
+    body_font = get_font(family_key, "regular", FONT_SIZES["body"])
+    _, body_lines = fit_text(draw, cfg.get("text", ""), family_key, "regular", FONT_SIZES["body"], CONTENT_WIDTH, 4)
     draw_text_block(draw, (MARGIN, y), body_lines, body_font, rc["text_color"], rc["stroke_color"], stroke_width=2)
 
 
-def _layout_trust(draw, canvas, cfg, colors, accent):
+def _layout_trust(draw, canvas, cfg, colors, accent, family_key):
     cw, ch = canvas.size
     box = (MARGIN, int(ch * 0.40), cw - MARGIN, int(ch * 0.82))
     rc = colors_for_region(canvas, box)
 
     y = box[1]
-    title_font, title_lines = fit_text(draw, cfg["title"], "bold", FONT_SIZES["title_medium"], CONTENT_WIDTH, 2)
+    title_font, title_lines = fit_text(draw, cfg["title"], family_key, "bold", FONT_SIZES["title_medium"], CONTENT_WIDTH, 2)
     y += draw_text_block(draw, (MARGIN, y), title_lines, title_font, rc["text_color"], rc["stroke_color"], stroke_width=3)
     y += 20
 
-    bullet_font = get_font("medium", FONT_SIZES["bullet"])
+    bullet_font = get_font(family_key, "medium", FONT_SIZES["bullet"])
     draw_bullets(
         draw, cfg.get("items", []), (MARGIN, y), bullet_font, rc["text_color"], accent, CONTENT_WIDTH, rc["stroke_color"]
     )
 
     if cfg.get("cta"):
-        draw_cta_button(draw, canvas.size, cfg["cta"], get_font("semibold", FONT_SIZES["subtitle"]), accent, y_ratio=0.90)
+        draw_cta_button(
+            draw, canvas.size, cfg["cta"], get_font(family_key, "semibold", FONT_SIZES["subtitle"]), accent, y_ratio=0.90
+        )
 
 
-def _layout_extra(draw, canvas, cfg, colors, accent):
+def _layout_extra(draw, canvas, cfg, colors, accent, family_key):
     # Слайды 6+: как "benefits", если есть items, иначе как "use_case"
     if cfg.get("items"):
-        _layout_benefits(draw, canvas, cfg, colors, accent)
+        _layout_benefits(draw, canvas, cfg, colors, accent, family_key)
     else:
-        _layout_use_case(draw, canvas, cfg, colors, accent)
+        _layout_use_case(draw, canvas, cfg, colors, accent, family_key)
 
 
 SLIDE_LAYOUTS = {
@@ -435,15 +542,28 @@ SLIDE_LAYOUTS = {
 def apply_text_overlay(canvas: Image.Image, slide_config: dict, color_scheme: str = "") -> Image.Image:
     """
     Наносит текстовую инфографику на уже скомпонованный слайд (товар на фоне).
-    slide_config - структура, собранная services/slide_builder.py.
+    slide_config - структура, собранная services/slide_builder.py. Шрифт и акцентный
+    цвет берутся из slide_config["font_family_key"] / ["accent_color_hex"], если
+    заданы (автоподбор по категории или ручная правка пользователем - см.
+    handlers/user.py), иначе используются шрифт по умолчанию и старый эвристический
+    подбор цвета по описанию color_scheme.
     """
     canvas = canvas.convert("RGB")
     overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    accent = parse_accent_color(color_scheme)
+    family_key = slide_config.get("font_family_key") or font_catalog.DEFAULT_FONT_KEY
+    if family_key not in font_catalog.FONT_CATALOG:
+        family_key = font_catalog.DEFAULT_FONT_KEY
+
+    accent_hex = slide_config.get("accent_color_hex")
+    if accent_hex and font_catalog.is_valid_hex_color(accent_hex):
+        accent = font_catalog.hex_to_rgb(accent_hex)
+    else:
+        accent = parse_accent_color(color_scheme)
+
     layout_fn = SLIDE_LAYOUTS.get(slide_config.get("slide_type", "extra"), _layout_extra)
-    layout_fn(draw, canvas, slide_config, {}, accent)
+    layout_fn(draw, canvas, slide_config, {}, accent, family_key)
 
     result = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
     return result

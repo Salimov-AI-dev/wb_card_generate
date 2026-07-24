@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import os
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -17,16 +18,20 @@ from database import models
 from handlers import payment
 from keyboards.user_kb import (
     cancel_kb,
+    color_list_kb,
     copy_seo_marketplace_kb,
     edit_marketplace_kb,
+    font_list_kb,
     marketplace_keep_or_change_kb,
     marketplace_kb,
+    photos_done_kb,
     result_actions_kb,
+    skip_hint_kb,
     slide_choice_kb,
     slide_count_kb,
     slide_field_kb,
 )
-from services import compositing, product_detect, seo_formatter, slide_builder, slide_render
+from services import compositing, font_catalog, product_detect, seo_formatter, slide_builder, slide_render
 from services.image_gen import ImageGenError
 from services.product_detect import ProductDetectError
 from utils.helpers import is_effectively_unlimited, marketplace_label, timestamp, validate_png
@@ -95,7 +100,10 @@ async def handle_document(message: Message, state: FSMContext, bot: Bot) -> None
     tg_id = message.from_user.id
     upload_dir = Path(config.UPLOADS_PATH) / str(tg_id)
     upload_dir.mkdir(parents=True, exist_ok=True)
-    file_path = str(upload_dir / f"input_{timestamp()}.png")
+    # uuid-суффикс - защита от коллизии имён, если несколько фото приходят в течение
+    # одной секунды (timestamp() имеет секундную точность, а фото при подборе
+    # ракурсов часто шлют одно за другим быстро)
+    file_path = str(upload_dir / f"input_{timestamp()}_{uuid.uuid4().hex[:8]}.png")
 
     await bot.download(doc, destination=file_path)
 
@@ -105,8 +113,69 @@ async def handle_document(message: Message, state: FSMContext, bot: Bot) -> None
         await message.answer(error)
         return
 
-    await state.update_data(input_file_path=file_path)
+    current_state = await state.get_state()
+    if current_state == GenerationStates.collecting_photos.state:
+        data = await state.get_data()
+        photos = data.get("product_photos", [])
+    else:
+        photos = []
 
+    if len(photos) >= config.MAX_SLIDES:
+        await message.answer(f"Уже собрано максимум фото ({config.MAX_SLIDES}). Нажми «Готово», чтобы продолжить.")
+        return
+
+    photos.append(file_path)
+    await state.update_data(product_photos=photos)
+    await state.set_state(GenerationStates.collecting_photos)
+
+    if len(photos) == 1:
+        text = (
+            "Фото получено ✅\n\n"
+            "Можешь прислать ещё фото ЭТОГО ЖЕ товара с других ракурсов - тогда для дополнительных "
+            "слайдов будут использованы твои настоящие фото вместо перерисовки нейросетью.\n\n"
+            "Когда закончишь - нажми «Готово»."
+        )
+    else:
+        text = f"Фото {len(photos)} добавлено ✅\n\nЕщё фото или жми «Готово»?"
+
+    await message.answer(text, reply_markup=photos_done_kb())
+
+
+@router.callback_query(GenerationStates.collecting_photos, F.data == "photos_done")
+async def photos_done(callback: CallbackQuery, state: FSMContext) -> None:
+    data = await state.get_data()
+    photos = data.get("product_photos", [])
+
+    if not photos:
+        await callback.answer("Сначала пришли хотя бы одно фото товара.", show_alert=True)
+        return
+
+    await state.update_data(input_file_path=photos[0], extra_photos=photos[1:])
+    await state.set_state(GenerationStates.waiting_product_hint)
+    await callback.message.answer(
+        "Опиши товар: точное название/модель и ключевые характеристики "
+        "(например: «Samsung Galaxy S26 Ultra, 512 ГБ, титановый чёрный»).\n\n"
+        "Это поможет нейросети не гадать по фото и не перепутать модель с похожей.\n\n"
+        "Если не хочешь указывать - нажми «Пропустить».",
+        reply_markup=skip_hint_kb(),
+    )
+    await callback.answer()
+
+
+@router.callback_query(GenerationStates.waiting_product_hint, F.data == "skip_product_hint")
+async def skip_product_hint(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.update_data(product_hint=None)
+    await _ask_marketplace(callback.message, state, callback.from_user.id)
+    await callback.answer()
+
+
+@router.message(GenerationStates.waiting_product_hint)
+async def product_hint_message(message: Message, state: FSMContext) -> None:
+    await state.update_data(product_hint=(message.text or "").strip())
+    await _ask_marketplace(message, state, message.from_user.id)
+
+
+async def _ask_marketplace(message: Message, state: FSMContext, tg_id: int) -> None:
     user = await models.get_user(tg_id)
     prior_generations = await models.list_user_generations(tg_id, limit=1)
 
@@ -165,6 +234,8 @@ async def _proceed_to_generation(message: Message, state: FSMContext, tg_id: int
     data = await state.get_data()
     input_file_path = data.get("input_file_path")
     marketplace = data.get("marketplace")
+    extra_photos = data.get("extra_photos", [])
+    product_hint = data.get("product_hint")
 
     if not input_file_path or not marketplace:
         await message.answer("Что-то пошло не так, начни заново: пришли PNG товара.")
@@ -181,18 +252,30 @@ async def _proceed_to_generation(message: Message, state: FSMContext, tg_id: int
         return
 
     await state.clear()
-    await _run_generation_pipeline(message, tg_id, marketplace, slide_count, input_file_path, cost, bot)
+    await _run_generation_pipeline(
+        message, tg_id, marketplace, slide_count, input_file_path, cost, bot, extra_photos, product_hint
+    )
 
 
 # ==================== Основной пайплайн генерации ====================
 
 async def _run_generation_pipeline(
-    message: Message, tg_id: int, marketplace: str, slide_count: int, input_file_path: str, cost: int, bot: Bot
+    message: Message,
+    tg_id: int,
+    marketplace: str,
+    slide_count: int,
+    input_file_path: str,
+    cost: int,
+    bot: Bot,
+    extra_photos: list[str] | None = None,
+    product_hint: str | None = None,
 ) -> None:
     status_msg = await message.answer("🤖 Анализирую товар...")
 
     try:
-        analysis, model_used = await product_detect.analyze_product(input_file_path, slide_count)
+        analysis, model_used = await product_detect.analyze_product(
+            input_file_path, slide_count, user_hint=product_hint
+        )
     except ProductDetectError as e:
         await status_msg.edit_text(str(e))
         return
@@ -209,7 +292,7 @@ async def _run_generation_pipeline(
     await status_msg.edit_text("🎨 Готовлю фоны и собираю слайды...")
 
     try:
-        slides_cfg = await slide_builder.build_slides(analysis, slide_count)
+        slides_cfg = await slide_builder.build_slides(analysis, slide_count, extra_photos=extra_photos)
         rendered = await asyncio.gather(
             *[slide_render.generate_and_render(cfg, input_file_path, output_dir) for cfg in slides_cfg]
         )
@@ -646,3 +729,152 @@ async def editslide_apply(message: Message, state: FSMContext) -> None:
         FSInputFile(path), caption=f"✅ «{FIELD_LABELS.get(field, field)}» на слайде {slide_number} обновлено."
     )
     await state.clear()
+
+
+# ==================== Изменить шрифт / цвет ====================
+# Правки рендеринга (без обращений к внешним API) - как и правки текста, бесплатны
+# и не тратят генерацию. Работают на кэшированном фоне слайда (load_cached_bg).
+
+@router.callback_query(F.data.startswith("changefont:"))
+async def changefont_ask_scope(callback: CallbackQuery) -> None:
+    generation_id = int(callback.data.split(":", 1)[1])
+    generation = await models.get_generation(generation_id)
+
+    if not generation or generation["user_tg_id"] != callback.from_user.id:
+        await callback.answer("Карточка не найдена.", show_alert=True)
+        return
+
+    await callback.message.answer(
+        f"Для какого слайда изменить шрифт? (1–{generation['slide_count']}) или для всех сразу?",
+        reply_markup=slide_choice_kb(generation_id, generation["slide_count"], "font_scope"),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("font_scope:"))
+async def font_scope_chosen(callback: CallbackQuery) -> None:
+    _, generation_id_str, target = callback.data.split(":")
+    await callback.message.answer("Выбери шрифт:", reply_markup=font_list_kb(int(generation_id_str), target))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("setfont:"))
+async def setfont_apply(callback: CallbackQuery) -> None:
+    _, generation_id_str, target, font_key = callback.data.split(":")
+    await callback.answer("Применяю...")
+    await _apply_style_change(
+        callback.message, int(generation_id_str), target, callback.from_user.id, font_family_key=font_key
+    )
+
+
+@router.callback_query(F.data.startswith("changecolor:"))
+async def changecolor_ask_scope(callback: CallbackQuery) -> None:
+    generation_id = int(callback.data.split(":", 1)[1])
+    generation = await models.get_generation(generation_id)
+
+    if not generation or generation["user_tg_id"] != callback.from_user.id:
+        await callback.answer("Карточка не найдена.", show_alert=True)
+        return
+
+    await callback.message.answer(
+        f"Для какого слайда изменить цвет? (1–{generation['slide_count']}) или для всех сразу?",
+        reply_markup=slide_choice_kb(generation_id, generation["slide_count"], "color_scope"),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("color_scope:"))
+async def color_scope_chosen(callback: CallbackQuery) -> None:
+    _, generation_id_str, target = callback.data.split(":")
+    await callback.message.answer("Выбери цвет:", reply_markup=color_list_kb(int(generation_id_str), target))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("setcolor:"))
+async def setcolor_apply(callback: CallbackQuery) -> None:
+    _, generation_id_str, target, font_key = callback.data.split(":")
+    accent_hex = font_catalog.accent_for_font(font_key)
+    await callback.answer("Применяю...")
+    await _apply_style_change(
+        callback.message, int(generation_id_str), target, callback.from_user.id, accent_color_hex=accent_hex
+    )
+
+
+@router.callback_query(F.data.startswith("setcolor_custom:"))
+async def setcolor_custom_start(callback: CallbackQuery, state: FSMContext) -> None:
+    _, generation_id_str, target = callback.data.split(":")
+    await state.update_data(generation_id=int(generation_id_str), target=target)
+    await state.set_state(EditStates.waiting_custom_color)
+    await callback.message.answer(
+        "Пришли цвет в формате HEX, например #2F6FED:", reply_markup=cancel_kb()
+    )
+    await callback.answer()
+
+
+@router.message(EditStates.waiting_custom_color)
+async def setcolor_custom_apply(message: Message, state: FSMContext) -> None:
+    hex_value = (message.text or "").strip()
+    if not font_catalog.is_valid_hex_color(hex_value):
+        await message.answer(
+            "Не похоже на HEX-цвет. Пришли в формате #RRGGBB, например #2F6FED, или нажми «Отмена».",
+            reply_markup=cancel_kb(),
+        )
+        return
+
+    data = await state.get_data()
+    await state.clear()
+    normalized = hex_value if hex_value.startswith("#") else f"#{hex_value}"
+    await _apply_style_change(message, data["generation_id"], data["target"], message.from_user.id, accent_color_hex=normalized)
+
+
+async def _apply_style_change(
+    message: Message,
+    generation_id: int,
+    target: str,
+    tg_id: int,
+    font_family_key: str | None = None,
+    accent_color_hex: str | None = None,
+) -> None:
+    """Перерисовывает один слайд или все слайды карточки с новым шрифтом/цветом (без вызовов AI)."""
+    generation = await models.get_generation(generation_id)
+    if not generation or generation["user_tg_id"] != tg_id:
+        await message.answer("Карточка не найдена.")
+        return
+
+    all_slides = await models.list_slides(generation_id)
+    targets = all_slides if target == "all" else [s for s in all_slides if s["slide_number"] == int(target)]
+
+    ts = Path(generation["output_dir"]).name
+    marketplaces_list = ["wb", "ozon"] if generation["marketplace"] == "both" else [generation["marketplace"]]
+
+    updated_paths: list[str] = []
+    for slide in targets:
+        bg_bytes = slide_render.load_cached_bg(generation["output_dir"], slide["slide_number"])
+        if bg_bytes is None:
+            continue
+
+        cfg = json.loads(slide["text_elements_json"])
+        if font_family_key:
+            cfg["font_family_key"] = font_family_key
+        if accent_color_hex:
+            cfg["accent_color_hex"] = accent_color_hex
+
+        image = slide_render.render_from_bg(cfg, generation["input_file_path"], bg_bytes)
+        paths = slide_render.save_final(image, generation["output_dir"], ts, slide["slide_number"], marketplaces_list)
+        await models.update_slide(
+            slide["id"], text_elements=cfg, output_file_wb=paths.get("wb"), output_file_ozon=paths.get("ozon")
+        )
+        updated_paths.append(paths.get("wb") or paths.get("ozon"))
+
+    if not updated_paths:
+        await message.answer("Не удалось применить изменения (не найден сохранённый фон слайда). Попробуй перегенерировать карточку.")
+        return
+
+    if len(updated_paths) == 1:
+        await message.answer_photo(FSInputFile(updated_paths[0]), caption="✅ Готово")
+    else:
+        media = [
+            InputMediaPhoto(media=FSInputFile(p), caption="✅ Готово" if i == 0 else None)
+            for i, p in enumerate(updated_paths)
+        ]
+        await message.answer_media_group(media=media)

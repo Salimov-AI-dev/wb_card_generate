@@ -2,6 +2,7 @@
 from aiogram.types import InlineKeyboardMarkup
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
+from services.font_catalog import FONT_CATALOG
 from utils.helpers import marketplace_label
 
 
@@ -67,18 +68,49 @@ def result_actions_kb(generation_id: int) -> InlineKeyboardMarkup:
     b.button(text="✏️ Изменить описание", callback_data=f"editdesc:{generation_id}")
     b.button(text="📋 Скопировать SEO", callback_data=f"copyseo:{generation_id}")
     b.button(text="🎨 Изменить текст на слайдах", callback_data=f"edittext:{generation_id}")
+    b.button(text="🔤 Изменить шрифт", callback_data=f"changefont:{generation_id}")
+    b.button(text="🎨 Изменить цвет", callback_data=f"changecolor:{generation_id}")
     b.adjust(1)
     return b.as_markup()
 
 
+# Действия, для которых в slide_choice_kb добавляется кнопка "Все слайды"
+# (в отличие от, например, "editslide", где правка всегда применяется к одному слайду)
+_SCOPE_ACTIONS_WITH_ALL = {"regen_slide", "font_scope", "color_scope"}
+
+
 def slide_choice_kb(generation_id: int, slide_count: int, action: str) -> InlineKeyboardMarkup:
-    """action: 'regen_slide' | 'editslide'"""
+    """action: 'regen_slide' | 'editslide' | 'font_scope' | 'color_scope'"""
     b = InlineKeyboardBuilder()
     for i in range(1, slide_count + 1):
         b.button(text=str(i), callback_data=f"{action}:{generation_id}:{i}")
-    if action == "regen_slide":
+    if action in _SCOPE_ACTIONS_WITH_ALL:
         b.button(text="Все слайды", callback_data=f"{action}:{generation_id}:all")
     b.adjust(5)
+    return b.as_markup()
+
+
+def font_list_kb(generation_id: int, target: str) -> InlineKeyboardMarkup:
+    """target - номер слайда или 'all'."""
+    b = InlineKeyboardBuilder()
+    for font_key, entry in FONT_CATALOG.items():
+        b.button(text=f"{entry['swatch']} {entry['label']}", callback_data=f"setfont:{generation_id}:{target}:{font_key}")
+    b.button(text="❌ Отмена", callback_data="cancel_action")
+    b.adjust(1)
+    return b.as_markup()
+
+
+def color_list_kb(generation_id: int, target: str) -> InlineKeyboardMarkup:
+    """target - номер слайда или 'all'."""
+    b = InlineKeyboardBuilder()
+    for font_key, entry in FONT_CATALOG.items():
+        b.button(
+            text=f"{entry['swatch']} {entry['label']} ({entry['accent']})",
+            callback_data=f"setcolor:{generation_id}:{target}:{font_key}",
+        )
+    b.button(text="🖌 Свой цвет (HEX)", callback_data=f"setcolor_custom:{generation_id}:{target}")
+    b.button(text="❌ Отмена", callback_data="cancel_action")
+    b.adjust(1)
     return b.as_markup()
 
 
@@ -103,6 +135,22 @@ def slide_field_kb(generation_id: int, slide_number: int, fields: list[tuple[str
     b = InlineKeyboardBuilder()
     for field_key, label in fields:
         b.button(text=label, callback_data=f"editfield:{generation_id}:{slide_number}:{field_key}")
+    b.button(text="❌ Отмена", callback_data="cancel_action")
+    b.adjust(1)
+    return b.as_markup()
+
+
+def photos_done_kb() -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.button(text="✅ Готово", callback_data="photos_done")
+    b.button(text="❌ Отмена", callback_data="cancel_action")
+    b.adjust(1)
+    return b.as_markup()
+
+
+def skip_hint_kb() -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.button(text="⏭ Пропустить", callback_data="skip_product_hint")
     b.button(text="❌ Отмена", callback_data="cancel_action")
     b.adjust(1)
     return b.as_markup()

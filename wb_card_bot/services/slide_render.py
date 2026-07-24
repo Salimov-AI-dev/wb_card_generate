@@ -34,18 +34,22 @@ def render_from_bg(slide_config: dict, product_path: str, bg_bytes: bytes) -> Im
     """
     Собирает финальный кадр (без обращений к внешним API) и накладывает текст.
 
-    scene_mode="kontext"   - bg_bytes уже содержит товар, перерисованный нейросетью
-                              в новой сцене/ракурсе (см. image_gen.generate_product_scene) -
-                              просто вписываем его в холст, повторно вставлять товар не нужно.
-    scene_mode="composite" (по умолчанию) - bg_bytes это ЧИСТЫЙ фон, товар (настоящее
-                              фото) вставляется поверх через compositing.composite_slide.
+    scene_mode="kontext"    - bg_bytes уже содержит товар, перерисованный нейросетью
+                               в новой сцене/ракурсе (см. image_gen.generate_product_scene) -
+                               просто вписываем его в холст, повторно вставлять товар не нужно.
+    scene_mode="photo"      - как "composite", но вместо основного фото товара
+                               используется другое реальное фото с ракурса, который
+                               прислал пользователь (slide_config["product_photo_path"]).
+    scene_mode="composite" (по умолчанию) - bg_bytes это ЧИСТЫЙ фон, товар (основное
+                               настоящее фото) вставляется поверх через compositing.composite_slide.
     """
     if slide_config.get("scene_mode") == "kontext":
         canvas = compositing.prepare_background(bg_bytes)
     else:
+        actual_product_path = slide_config.get("product_photo_path") or product_path
         canvas = compositing.composite_slide(
             background_bytes=bg_bytes,
-            product_png_path=product_path,
+            product_png_path=actual_product_path,
             placement=slide_config["product_placement"],
             product_scale=slide_config["product_scale"],
             vertical_bias=slide_config["vertical_bias"],
