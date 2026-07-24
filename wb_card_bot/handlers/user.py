@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 import os
@@ -12,6 +13,7 @@ from pathlib import Path
 from aiogram import Bot, F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile, InputMediaPhoto, Message
+from PIL import Image
 
 import config
 from database import models
@@ -22,6 +24,7 @@ from keyboards.user_kb import (
     copy_seo_marketplace_kb,
     edit_marketplace_kb,
     font_list_kb,
+    logo_choice_kb,
     marketplace_keep_or_change_kb,
     marketplace_kb,
     photos_done_kb,
@@ -30,8 +33,9 @@ from keyboards.user_kb import (
     slide_choice_kb,
     slide_count_kb,
     slide_field_kb,
+    template_choice_kb,
 )
-from services import compositing, font_catalog, product_detect, seo_formatter, slide_builder, slide_render
+from services import compositing, font_catalog, product_detect, seo_formatter, slide_builder, slide_render, text_overlay
 from services.image_gen import ImageGenError
 from services.product_detect import ProductDetectError
 from utils.helpers import is_effectively_unlimited, marketplace_label, timestamp, validate_png
@@ -80,6 +84,42 @@ async def handle_photo_warning(message: Message) -> None:
         "стирает прозрачность фона.\n\n"
         "Пришли PNG как ФАЙЛ (📎 → Файл / Документ), чтобы прозрачность сохранилась."
     )
+
+
+@router.message(GenerationStates.waiting_logo_upload, F.document)
+async def handle_logo_upload(message: Message, state: FSMContext, bot: Bot) -> None:
+    """
+    Зарегистрирован ДО общего handle_document (F.document без фильтра состояния) -
+    иначе тот перехватил бы этот же PNG-документ как ещё одно фото товара.
+    """
+    doc = message.document
+    file_name = (doc.file_name or "").lower()
+    is_png = (doc.mime_type == "image/png") or file_name.endswith(".png")
+
+    if not is_png:
+        await message.answer("Нужен файл в формате PNG (логотип без фона).")
+        return
+
+    if doc.file_size and doc.file_size > MAX_UPLOAD_SIZE:
+        await message.answer("Файл слишком большой (максимум 10 МБ).")
+        return
+
+    tg_id = message.from_user.id
+    upload_dir = Path(config.UPLOADS_PATH) / str(tg_id)
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    file_path = str(upload_dir / f"logo_{timestamp()}_{uuid.uuid4().hex[:8]}.png")
+
+    await bot.download(doc, destination=file_path)
+
+    ok, error = validate_png(file_path)
+    if not ok:
+        os.remove(file_path)
+        await message.answer(error)
+        return
+
+    await state.update_data(logo_path=file_path)
+    await message.answer("Логотип получен ✅")
+    await _ask_marketplace(message, state, tg_id)
 
 
 @router.message(F.document)
@@ -165,14 +205,39 @@ async def photos_done(callback: CallbackQuery, state: FSMContext) -> None:
 @router.callback_query(GenerationStates.waiting_product_hint, F.data == "skip_product_hint")
 async def skip_product_hint(callback: CallbackQuery, state: FSMContext) -> None:
     await state.update_data(product_hint=None)
-    await _ask_marketplace(callback.message, state, callback.from_user.id)
+    await _ask_logo(callback.message, state)
     await callback.answer()
 
 
 @router.message(GenerationStates.waiting_product_hint)
 async def product_hint_message(message: Message, state: FSMContext) -> None:
     await state.update_data(product_hint=(message.text or "").strip())
-    await _ask_marketplace(message, state, message.from_user.id)
+    await _ask_logo(message, state)
+
+
+async def _ask_logo(message: Message, state: FSMContext) -> None:
+    await state.set_state(GenerationStates.waiting_logo_choice)
+    await message.answer(
+        "Добавить логотип бренда на слайды карточки?",
+        reply_markup=logo_choice_kb(),
+    )
+
+
+@router.callback_query(GenerationStates.waiting_logo_choice, F.data == "logo_no")
+async def logo_choice_no(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.update_data(logo_path=None)
+    await _ask_marketplace(callback.message, state, callback.from_user.id)
+    await callback.answer()
+
+
+@router.callback_query(GenerationStates.waiting_logo_choice, F.data == "logo_yes")
+async def logo_choice_yes(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(GenerationStates.waiting_logo_upload)
+    await callback.message.answer(
+        "Пришли логотип бренда PNG-файлом (📎 → Файл/Документ) без фона (с прозрачностью).",
+        reply_markup=cancel_kb(),
+    )
+    await callback.answer()
 
 
 async def _ask_marketplace(message: Message, state: FSMContext, tg_id: int) -> None:
@@ -236,6 +301,7 @@ async def _proceed_to_generation(message: Message, state: FSMContext, tg_id: int
     marketplace = data.get("marketplace")
     extra_photos = data.get("extra_photos", [])
     product_hint = data.get("product_hint")
+    logo_path = data.get("logo_path")
 
     if not input_file_path or not marketplace:
         await message.answer("Что-то пошло не так, начни заново: пришли PNG товара.")
@@ -251,9 +317,50 @@ async def _proceed_to_generation(message: Message, state: FSMContext, tg_id: int
         await state.clear()
         return
 
+    # Количество слайдов и площадка НЕ входят в шаблон дизайна - их спрашиваем
+    # всегда заново (пользователь может каждый раз хотеть другое количество).
+    # Шаг выбора шаблона показываем, только если у пользователя вообще есть
+    # сохранённые шаблоны - иначе не усложняем сценарий для новых пользователей.
+    templates = await models.list_design_templates(tg_id)
+    if templates:
+        await state.update_data(slide_count=slide_count, cost=cost)
+        await state.set_state(GenerationStates.waiting_template_choice)
+        await message.answer(
+            "Использовать сохранённый шаблон дизайна (шрифт/цвет/стиль сцены)?",
+            reply_markup=template_choice_kb(templates),
+        )
+        return
+
     await state.clear()
     await _run_generation_pipeline(
-        message, tg_id, marketplace, slide_count, input_file_path, cost, bot, extra_photos, product_hint
+        message, tg_id, marketplace, slide_count, input_file_path, cost, bot, extra_photos, product_hint,
+        logo_path=logo_path,
+    )
+
+
+@router.callback_query(GenerationStates.waiting_template_choice, F.data.startswith("usetemplate:"))
+async def template_choice_chosen(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    target = callback.data.split(":", 1)[1]
+    data = await state.get_data()
+
+    style_template = None
+    if target != "none":
+        style_template = await models.get_design_template(int(target))
+
+    await state.clear()
+    await callback.answer()
+    await _run_generation_pipeline(
+        callback.message,
+        callback.from_user.id,
+        data["marketplace"],
+        data["slide_count"],
+        data["input_file_path"],
+        data["cost"],
+        bot,
+        data.get("extra_photos", []),
+        data.get("product_hint"),
+        style_template=style_template,
+        logo_path=data.get("logo_path"),
     )
 
 
@@ -269,6 +376,8 @@ async def _run_generation_pipeline(
     bot: Bot,
     extra_photos: list[str] | None = None,
     product_hint: str | None = None,
+    style_template: dict | None = None,
+    logo_path: str | None = None,
 ) -> None:
     status_msg = await message.answer("🤖 Анализирую товар...")
 
@@ -292,7 +401,9 @@ async def _run_generation_pipeline(
     await status_msg.edit_text("🎨 Готовлю фоны и собираю слайды...")
 
     try:
-        slides_cfg = await slide_builder.build_slides(analysis, slide_count, extra_photos=extra_photos)
+        slides_cfg = await slide_builder.build_slides(
+            analysis, slide_count, extra_photos=extra_photos, style_template=style_template, logo_path=logo_path
+        )
         rendered = await asyncio.gather(
             *[slide_render.generate_and_render(cfg, input_file_path, output_dir) for cfg in slides_cfg]
         )
@@ -307,6 +418,21 @@ async def _run_generation_pipeline(
         return
 
     marketplaces_list = ["wb", "ozon"] if marketplace == "both" else [marketplace]
+
+    # Единая цветовая тема текста на ВСЮ карточку (по средней яркости всех сгенерированных
+    # сцен), а не отдельно для каждого слайда - иначе от слайда к слайду "прыгает" белый/
+    # чёрный текст и карточка выглядит несогласованной. Пере-рендер текста дешёвый
+    # (без обращений к AI - просто Pillow поверх уже готовых fон/сцен).
+    theme = text_overlay.decide_card_theme(
+        [Image.open(io.BytesIO(bg_bytes)) for _img, bg_bytes, _src in rendered]
+    )
+    rendered_final: list[tuple[Image.Image, bytes, str]] = []
+    for cfg, (_old_image, bg_bytes, source) in zip(slides_cfg, rendered):
+        cfg["text_color"] = list(theme["text_color"])
+        cfg["stroke_color"] = list(theme["stroke_color"])
+        image = slide_render.render_from_bg(cfg, input_file_path, bg_bytes)
+        rendered_final.append((image, bg_bytes, source))
+    rendered = rendered_final
 
     for cfg, (image, _bg_bytes, _source) in zip(slides_cfg, rendered):
         paths = slide_render.save_final(image, output_dir, ts, cfg["slide_number"], marketplaces_list)
@@ -731,6 +857,98 @@ async def editslide_apply(message: Message, state: FSMContext) -> None:
     await state.clear()
 
 
+# ==================== Перегенерировать текст ====================
+# Бесплатно (как и editfield) - общий с ним лимит max_slide_text_edits на слайд.
+# В отличие от editfield (пользователь сам печатает новый текст), здесь LLM сама
+# переписывает формулировку заново, сохраняя факты и тип полей слайда.
+
+@router.callback_query(F.data.startswith("regentext:"))
+async def regentext_ask_slide(callback: CallbackQuery) -> None:
+    generation_id = int(callback.data.split(":", 1)[1])
+    generation = await models.get_generation(generation_id)
+
+    if not generation or generation["user_tg_id"] != callback.from_user.id:
+        await callback.answer("Карточка не найдена.", show_alert=True)
+        return
+
+    await callback.message.answer(
+        f"Какой слайд перегенерировать? (1–{generation['slide_count']}) или все сразу?",
+        reply_markup=slide_choice_kb(generation_id, generation["slide_count"], "regentext_slide"),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("regentext_slide:"))
+async def regentext_slide_apply(callback: CallbackQuery) -> None:
+    _, generation_id_str, target = callback.data.split(":")
+    generation_id = int(generation_id_str)
+    generation = await models.get_generation(generation_id)
+
+    if not generation or generation["user_tg_id"] != callback.from_user.id:
+        await callback.answer("Карточка не найдена.", show_alert=True)
+        return
+
+    await callback.answer("Перегенерирую текст...")
+
+    all_slides = await models.list_slides(generation_id)
+    targets = all_slides if target == "all" else [s for s in all_slides if s["slide_number"] == int(target)]
+
+    max_edits = await models.get_setting_int("max_slide_text_edits", 3)
+    ts = Path(generation["output_dir"]).name
+    marketplaces_list = ["wb", "ozon"] if generation["marketplace"] == "both" else [generation["marketplace"]]
+
+    updated_paths: list[str] = []
+    skipped_limit = 0
+    for slide in targets:
+        if slide["edits_used"] >= max_edits:
+            skipped_limit += 1
+            continue
+
+        bg_bytes = slide_render.load_cached_bg(generation["output_dir"], slide["slide_number"])
+        if bg_bytes is None:
+            continue
+
+        cfg = json.loads(slide["text_elements_json"])
+        try:
+            new_content = await product_detect.regenerate_slide_content(
+                generation["product_name"] or "товар",
+                generation["product_category"] or "",
+                slide["slide_type"],
+                cfg,
+            )
+        except ProductDetectError as e:
+            await callback.message.answer(f"Слайд {slide['slide_number']}: {e}")
+            continue
+
+        cfg.update(new_content)
+        image = slide_render.render_from_bg(cfg, generation["input_file_path"], bg_bytes)
+        paths = slide_render.save_final(image, generation["output_dir"], ts, slide["slide_number"], marketplaces_list)
+        await models.update_slide(
+            slide["id"], text_elements=cfg, output_file_wb=paths.get("wb"), output_file_ozon=paths.get("ozon")
+        )
+        await models.increment_slide_edits(slide["id"])
+        updated_paths.append(paths.get("wb") or paths.get("ozon"))
+
+    if skipped_limit:
+        await callback.message.answer(
+            f"⚠️ Для {skipped_limit} слайд(ов) достигнут лимит правок текста ({max_edits}) - пропущены."
+        )
+
+    if not updated_paths:
+        if not skipped_limit:
+            await callback.message.answer("Не удалось перегенерировать текст. Попробуй позже.")
+        return
+
+    if len(updated_paths) == 1:
+        await callback.message.answer_photo(FSInputFile(updated_paths[0]), caption="✅ Текст перегенерирован")
+    else:
+        media = [
+            InputMediaPhoto(media=FSInputFile(p), caption="✅ Текст перегенерирован" if i == 0 else None)
+            for i, p in enumerate(updated_paths)
+        ]
+        await callback.message.answer_media_group(media=media)
+
+
 # ==================== Изменить шрифт / цвет ====================
 # Правки рендеринга (без обращений к внешним API) - как и правки текста, бесплатны
 # и не тратят генерацию. Работают на кэшированном фоне слайда (load_cached_bg).
@@ -878,3 +1096,53 @@ async def _apply_style_change(
             for i, p in enumerate(updated_paths)
         ]
         await message.answer_media_group(media=media)
+
+
+# ==================== Сохранить как шаблон дизайна ====================
+# Шаблон хранит только шрифт/цвет/предпочитаемый стиль сцены (surface/lighting/mood) -
+# НЕ количество слайдов и НЕ площадку, их продолжаем спрашивать при каждой генерации.
+
+@router.callback_query(F.data.startswith("savetemplate:"))
+async def savetemplate_start(callback: CallbackQuery, state: FSMContext) -> None:
+    generation_id = int(callback.data.split(":", 1)[1])
+    generation = await models.get_generation(generation_id)
+
+    if not generation or generation["user_tg_id"] != callback.from_user.id:
+        await callback.answer("Карточка не найдена.", show_alert=True)
+        return
+
+    slides = await models.list_slides(generation_id)
+    if not slides:
+        await callback.answer("В карточке нет слайдов.", show_alert=True)
+        return
+
+    await state.update_data(generation_id=generation_id)
+    await state.set_state(EditStates.waiting_template_name)
+    await callback.message.answer("Как назвать шаблон?", reply_markup=cancel_kb())
+    await callback.answer()
+
+
+@router.message(EditStates.waiting_template_name)
+async def savetemplate_apply(message: Message, state: FSMContext) -> None:
+    name = (message.text or "").strip()
+    if not name:
+        await message.answer("Название не может быть пустым. Пришли текст или нажми «Отмена».", reply_markup=cancel_kb())
+        return
+
+    data = await state.get_data()
+    slides = await models.list_slides(data["generation_id"])
+    cfg = json.loads(slides[0]["text_elements_json"])
+
+    await models.create_design_template(
+        message.from_user.id,
+        name,
+        cfg.get("font_family_key") or font_catalog.DEFAULT_FONT_KEY,
+        cfg.get("accent_color_hex") or font_catalog.accent_for_font(font_catalog.DEFAULT_FONT_KEY),
+        cfg.get("surface_description", ""),
+        cfg.get("lighting", ""),
+        cfg.get("mood", ""),
+    )
+    await message.answer(
+        f"✅ Шаблон «{name}» сохранён. В следующий раз при генерации сможешь выбрать его вместо автоподбора стиля."
+    )
+    await state.clear()

@@ -37,13 +37,16 @@ def render_from_bg(slide_config: dict, product_path: str, bg_bytes: bytes) -> Im
     scene_mode="kontext"    - bg_bytes уже содержит товар, перерисованный нейросетью
                                в новой сцене/ракурсе (см. image_gen.generate_product_scene) -
                                просто вписываем его в холст, повторно вставлять товар не нужно.
+    scene_mode="graphic"    - слайд без товара вообще (has_product=False, см.
+                               category_presets.py) - bg_bytes уже готовый графический
+                               фон под текст/бейджи, товар не вставляется.
     scene_mode="photo"      - как "composite", но вместо основного фото товара
                                используется другое реальное фото с ракурса, который
                                прислал пользователь (slide_config["product_photo_path"]).
     scene_mode="composite" (по умолчанию) - bg_bytes это ЧИСТЫЙ фон, товар (основное
                                настоящее фото) вставляется поверх через compositing.composite_slide.
     """
-    if slide_config.get("scene_mode") == "kontext":
+    if slide_config.get("scene_mode") in ("kontext", "graphic"):
         canvas = compositing.prepare_background(bg_bytes)
     else:
         actual_product_path = slide_config.get("product_photo_path") or product_path

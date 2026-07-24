@@ -436,3 +436,50 @@ async def count_referrals() -> int:
     conn = get_conn()
     cur = await conn.execute("SELECT COUNT(*) AS c FROM referrals")
     return (await cur.fetchone())["c"]
+
+
+# ==================== DESIGN TEMPLATES ====================
+
+async def create_design_template(
+    user_tg_id: int,
+    name: str,
+    font_family_key: str,
+    accent_color_hex: str,
+    surface_description: str = "",
+    lighting: str = "",
+    mood: str = "",
+) -> int:
+    conn = get_conn()
+    cur = await conn.execute(
+        """
+        INSERT INTO design_templates
+            (user_tg_id, name, font_family_key, accent_color_hex, surface_description, lighting, mood)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (user_tg_id, name, font_family_key, accent_color_hex, surface_description, lighting, mood),
+    )
+    await conn.commit()
+    return cur.lastrowid
+
+
+async def list_design_templates(user_tg_id: int) -> list[dict]:
+    conn = get_conn()
+    cur = await conn.execute(
+        "SELECT * FROM design_templates WHERE user_tg_id = ? ORDER BY id DESC", (user_tg_id,)
+    )
+    return _rows(await cur.fetchall())
+
+
+async def get_design_template(template_id: int) -> Optional[dict]:
+    conn = get_conn()
+    cur = await conn.execute("SELECT * FROM design_templates WHERE id = ?", (template_id,))
+    return _row(await cur.fetchone())
+
+
+async def delete_design_template(template_id: int, user_tg_id: int) -> bool:
+    conn = get_conn()
+    cur = await conn.execute(
+        "DELETE FROM design_templates WHERE id = ? AND user_tg_id = ?", (template_id, user_tg_id)
+    )
+    await conn.commit()
+    return cur.rowcount > 0

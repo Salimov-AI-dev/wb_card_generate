@@ -68,19 +68,31 @@ def result_actions_kb(generation_id: int) -> InlineKeyboardMarkup:
     b.button(text="✏️ Изменить описание", callback_data=f"editdesc:{generation_id}")
     b.button(text="📋 Скопировать SEO", callback_data=f"copyseo:{generation_id}")
     b.button(text="🎨 Изменить текст на слайдах", callback_data=f"edittext:{generation_id}")
+    b.button(text="🔁 Перегенерировать текст", callback_data=f"regentext:{generation_id}")
     b.button(text="🔤 Изменить шрифт", callback_data=f"changefont:{generation_id}")
     b.button(text="🎨 Изменить цвет", callback_data=f"changecolor:{generation_id}")
+    b.button(text="💾 Сохранить как шаблон", callback_data=f"savetemplate:{generation_id}")
+    b.adjust(1)
+    return b.as_markup()
+
+
+def template_choice_kb(templates: list[dict]) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    for t in templates:
+        b.button(text=f"📐 {t['name']}", callback_data=f"usetemplate:{t['id']}")
+    b.button(text="🚫 Без шаблона (автоподбор)", callback_data="usetemplate:none")
+    b.button(text="❌ Отмена", callback_data="cancel_action")
     b.adjust(1)
     return b.as_markup()
 
 
 # Действия, для которых в slide_choice_kb добавляется кнопка "Все слайды"
 # (в отличие от, например, "editslide", где правка всегда применяется к одному слайду)
-_SCOPE_ACTIONS_WITH_ALL = {"regen_slide", "font_scope", "color_scope"}
+_SCOPE_ACTIONS_WITH_ALL = {"regen_slide", "font_scope", "color_scope", "regentext_slide"}
 
 
 def slide_choice_kb(generation_id: int, slide_count: int, action: str) -> InlineKeyboardMarkup:
-    """action: 'regen_slide' | 'editslide' | 'font_scope' | 'color_scope'"""
+    """action: 'regen_slide' | 'editslide' | 'font_scope' | 'color_scope' | 'regentext_slide'"""
     b = InlineKeyboardBuilder()
     for i in range(1, slide_count + 1):
         b.button(text=str(i), callback_data=f"{action}:{generation_id}:{i}")
@@ -152,6 +164,14 @@ def skip_hint_kb() -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
     b.button(text="⏭ Пропустить", callback_data="skip_product_hint")
     b.button(text="❌ Отмена", callback_data="cancel_action")
+    b.adjust(1)
+    return b.as_markup()
+
+
+def logo_choice_kb() -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.button(text="✅ Да, добавить логотип", callback_data="logo_yes")
+    b.button(text="🚫 Без логотипа", callback_data="logo_no")
     b.adjust(1)
     return b.as_markup()
 

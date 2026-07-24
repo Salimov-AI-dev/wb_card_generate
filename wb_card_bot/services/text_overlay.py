@@ -223,11 +223,30 @@ def parse_accent_color(color_scheme: str) -> tuple[int, int, int]:
     return DEFAULT_ACCENT
 
 
+def _luminance(rgb: tuple[int, int, int]) -> float:
+    r, g, b = rgb
+    return 0.299 * r + 0.587 * g + 0.114 * b
+
+
 def _readable_text_color(bg_rgb: tuple[int, int, int]) -> tuple[int, int, int]:
     """Белый или тёмный текст поверх заливки bg_rgb - в зависимости от её яркости."""
-    r, g, b = bg_rgb
-    brightness = 0.299 * r + 0.587 * g + 0.114 * b
-    return (255, 255, 255) if brightness < 150 else (20, 20, 20)
+    return (255, 255, 255) if _luminance(bg_rgb) < 150 else (20, 20, 20)
+
+
+def _title_fill_color(accent: tuple[int, int, int], theme_text_color: tuple[int, int, int]) -> tuple[int, int, int]:
+    """
+    Заголовок красится в акцентный цвет карточки - это то, что реально видно при
+    смене цвета кнопкой "Изменить цвет" (не только маркеры буллитов). НО: если
+    акцент недостаточно контрастен относительно темы карточки (например, тёмный
+    бордовый акцент на теме с белым текстом на тёмном фоне - тогда заголовок
+    получился бы тёмным по тёмному и стал бы нечитаем), откатываемся на нейтральный
+    цвет темы вместо акцента.
+    """
+    accent_l = _luminance(accent)
+    theme_l = _luminance(theme_text_color)
+    if theme_l > 128:  # тема ожидает светлый текст (фон тёмный) - акцент не должен быть слишком тёмным
+        return accent if accent_l > 90 else theme_text_color
+    return accent if accent_l < 180 else theme_text_color  # тема ожидает тёмный текст (фон светлый)
 
 
 def sample_brightness(image: Image.Image, box: tuple[int, int, int, int]) -> float:
@@ -243,14 +262,43 @@ def sample_brightness(image: Image.Image, box: tuple[int, int, int, int]) -> flo
 
 def colors_for_region(image: Image.Image, box: tuple[int, int, int, int]) -> dict:
     """
-    Текст ложится прямо на фон без подложки-заливки: цвет текста и его обводки
-    (stroke) подбираются под яркость фона в зоне текста, чтобы читалось само по
-    себе (за счёт цветокора и контраста), а не за счёт полупрозрачного блока.
+    Фоллбэк для старых слайдов (созданных до появления единой темы карточки, см.
+    decide_card_theme): цвет текста и обводки подбираются под яркость фона именно
+    в этой зоне. Раньше это вызывалось для КАЖДОГО слайда отдельно, из-за чего
+    один слайд получал белый текст, другой - чёрный, и карточка выглядела
+    несогласованно. Теперь тема решается один раз на всю карточку.
     """
     brightness = sample_brightness(image, box)
     if brightness < 140:
         return {"text_color": (255, 255, 255), "stroke_color": (25, 25, 25)}
     return {"text_color": (20, 20, 20), "stroke_color": (255, 255, 255)}
+
+
+def decide_card_theme(backgrounds: list[Image.Image]) -> dict:
+    """
+    Определяет ЕДИНУЮ на всю карточку тему текста (light/dark) по средней яркости
+    всех сгенерированных фонов/сцен - чтобы все слайды карточки выглядели как один
+    согласованный дизайн, а не менялись местами белый/чёрный текст от слайда к слайду.
+    """
+    total = 0.0
+    count = 0
+    for img in backgrounds:
+        gray = img.convert("L")
+        pixels = list(gray.getdata())
+        total += sum(pixels)
+        count += len(pixels)
+
+    brightness = total / count if count else 128.0
+    if brightness < 140:
+        return {"text_color": (255, 255, 255), "stroke_color": (25, 25, 25)}
+    return {"text_color": (20, 20, 20), "stroke_color": (255, 255, 255)}
+
+
+def _theme_colors(cfg: dict, canvas: Image.Image, box: tuple[int, int, int, int]) -> dict:
+    """Единая тема карточки (cfg["text_color"]/["stroke_color"]), либо фоллбэк на сэмплинг по месту."""
+    if cfg.get("text_color") and cfg.get("stroke_color"):
+        return {"text_color": tuple(cfg["text_color"]), "stroke_color": tuple(cfg["stroke_color"])}
+    return colors_for_region(canvas, box)
 
 
 # ==================== Измерение и перенос текста ====================
@@ -420,16 +468,108 @@ def draw_bullets(
     return y - start_xy[1]
 
 
+def draw_pill(
+    draw: ImageDraw.ImageDraw,
+    xy: tuple[int, int],
+    text: str,
+    font: ImageFont.ImageFont,
+    bg_color: tuple,
+    text_color: tuple | None = None,
+) -> tuple[int, int]:
+    """Рисует одну пилюлю (stadium-бейдж) в точке xy (левый верхний угол).
+    Возвращает (width, height) занятого места - для раскладки потоком, см. draw_pill_flow."""
+    text_color = text_color or _readable_text_color(bg_color)
+    pad_x, pad_y = 22, 14
+    x, y = xy
+    w, h = _measure(draw, text, font)
+    box = (x, y, x + w + pad_x * 2, y + h + pad_y * 2)
+    radius = (box[3] - box[1]) // 2
+    draw.rounded_rectangle(box, radius=radius, fill=bg_color)
+    draw.text((x + pad_x, y + pad_y), text, font=font, fill=text_color)
+    return box[2] - box[0], box[3] - box[1]
+
+
+def draw_pill_flow(
+    draw: ImageDraw.ImageDraw,
+    items: list[str],
+    start_xy: tuple[int, int],
+    family_key: str,
+    weight: str,
+    size: int,
+    max_width: int,
+    bg_color: tuple,
+    text_color: tuple | None = None,
+    gap_x: int = 16,
+    gap_y: int = 16,
+) -> int:
+    """
+    Раскладывает бейджи-пилюли "облаком тегов" (поток слева направо, перенос на новую
+    строку при нехватке места) - именно так на реальных карточках WB показывают
+    характеристики товара (см. category_presets.py), вместо колонки обычного текста
+    рядом с товаром.
+
+    Принимает family_key/weight/size, а не готовый font (в отличие от draw_bullets и
+    похожих функций) - шрифт нужно уметь уменьшать индивидуально для одной пилюли,
+    если её текст не помещается по ширине даже на отдельной строке.
+    """
+    pad_x = 22
+    x0, y0 = start_xy
+    x, y = x0, y0
+    row_h = 0
+
+    for item in items:
+        cur_size = size
+        font = get_font(family_key, weight, cur_size)
+        w, _ = _measure(draw, item, font)
+        while w + pad_x * 2 > max_width and cur_size > MIN_FONT_SIZE:
+            cur_size -= 2
+            font = get_font(family_key, weight, cur_size)
+            w, _ = _measure(draw, item, font)
+
+        pill_w = w + pad_x * 2
+        if x != x0 and x + pill_w > x0 + max_width:
+            x = x0
+            y += row_h + gap_y
+            row_h = 0
+
+        actual_w, actual_h = draw_pill(draw, (x, y), item, font, bg_color, text_color)
+        x += actual_w + gap_x
+        row_h = max(row_h, actual_h)
+
+    return (y + row_h) - y0
+
+
 # ==================== Макеты по типам слайдов ====================
 
 MARGIN = 45
 CONTENT_WIDTH = config.CANVAS_WIDTH - 2 * MARGIN
 
 
+def _has_product(cfg: dict) -> bool:
+    """cfg["has_product"] отсутствует у слайдов, сохранённых до этой фичи - тогда
+    считаем True (старое поведение: настоящий товар был на любом non-hero слайде)."""
+    return cfg.get("has_product", True)
+
+
+# Логотип (см. _paste_logo ниже) накладывается поверх ВСЕГО в самом конце рендера,
+# по центру сверху - но макеты рисуют свой текст независимо от этого и по умолчанию
+# начинают контент близко к верху холста (особенно hero/benefits/full-width-варианты
+# без товара), из-за чего заголовок оказывался нарисован ПОД логотипом. _top_offset
+# резервирует то же место сверху, что займёт логотип, если он вообще задан на карточке.
+LOGO_MAX_HEIGHT_RATIO = 0.08
+LOGO_MARGIN_TOP = 30
+LOGO_RESERVED_TOP = LOGO_MARGIN_TOP + int(config.CANVAS_HEIGHT * LOGO_MAX_HEIGHT_RATIO) + 24
+
+
+def _top_offset(cfg: dict) -> int:
+    return LOGO_RESERVED_TOP if cfg.get("logo_path") else 0
+
+
 def _layout_hero(draw, canvas, cfg, colors, accent, family_key):
     cw, ch = canvas.size
     top_box = (0, 0, cw, int(ch * 0.36))
-    rc = colors_for_region(canvas, top_box)
+    rc = _theme_colors(cfg, canvas, top_box)
+    title_fill = _title_fill_color(accent, rc["text_color"])
 
     if cfg.get("badge"):
         draw_badge(draw, canvas.size, cfg["badge"], get_font(family_key, "bold", FONT_SIZES["badge"]), accent)
@@ -438,8 +578,8 @@ def _layout_hero(draw, canvas, cfg, colors, accent, family_key):
         draw, cfg["title"], family_key, "bold", FONT_SIZES["title_large"], CONTENT_WIDTH, max_lines=2
     )
 
-    y = int(ch * 0.07)
-    y += draw_text_block(draw, (MARGIN, y), title_lines, title_font, rc["text_color"], rc["stroke_color"], stroke_width=4)
+    y = int(ch * 0.07) + _top_offset(cfg)
+    y += draw_text_block(draw, (MARGIN, y), title_lines, title_font, title_fill, rc["stroke_color"], stroke_width=4)
 
     if cfg.get("subtitle"):
         y += 14
@@ -451,15 +591,38 @@ def _layout_hero(draw, canvas, cfg, colors, accent, family_key):
 
 def _layout_specs(draw, canvas, cfg, colors, accent, family_key):
     cw, ch = canvas.size
+
+    if not _has_product(cfg):
+        # Слайд-характеристики без товара (has_product=False, см. category_presets.py) -
+        # как на реальных карточках WB: крупный заголовок + "облако" пилюль-бейджей на
+        # всю ширину холста, вместо узкой колонки текста рядом с товаром.
+        box = (MARGIN, int(ch * 0.08) + _top_offset(cfg), cw - MARGIN, ch - MARGIN)
+        rc = _theme_colors(cfg, canvas, box)
+        title_fill = _title_fill_color(accent, rc["text_color"])
+
+        y = box[1]
+        title_font, title_lines = fit_text(
+            draw, cfg["title"], family_key, "bold", FONT_SIZES["title_large"], CONTENT_WIDTH, 2
+        )
+        y += draw_text_block(draw, (MARGIN, y), title_lines, title_font, title_fill, rc["stroke_color"], stroke_width=4)
+        y += 36
+
+        draw_pill_flow(
+            draw, cfg.get("items", []) or [], (MARGIN, y), family_key, "semibold", FONT_SIZES["bullet"],
+            CONTENT_WIDTH, accent,
+        )
+        return
+
     # Товар размещён слева (см. product_placement="left" в slide_builder) - текст в правой колонке
     col_x = int(cw * 0.44)
     col_width = cw - col_x - MARGIN
-    box = (col_x, int(ch * 0.30), cw - MARGIN, int(ch * 0.85))
-    rc = colors_for_region(canvas, box)
+    box = (col_x, int(ch * 0.30) + _top_offset(cfg), cw - MARGIN, int(ch * 0.85))
+    rc = _theme_colors(cfg, canvas, box)
+    title_fill = _title_fill_color(accent, rc["text_color"])
 
     y = box[1]
     title_font, title_lines = fit_text(draw, cfg["title"], family_key, "bold", FONT_SIZES["title_medium"], col_width, 2)
-    y += draw_text_block(draw, (col_x, y), title_lines, title_font, rc["text_color"], rc["stroke_color"], stroke_width=3)
+    y += draw_text_block(draw, (col_x, y), title_lines, title_font, title_fill, rc["stroke_color"], stroke_width=3)
     y += 20
 
     body_font = get_font(family_key, "medium", FONT_SIZES["bullet"])
@@ -471,12 +634,13 @@ def _layout_specs(draw, canvas, cfg, colors, accent, family_key):
 
 def _layout_benefits(draw, canvas, cfg, colors, accent, family_key):
     cw, ch = canvas.size
-    box = (MARGIN, int(ch * 0.05), cw - MARGIN, int(ch * 0.62))
-    rc = colors_for_region(canvas, box)
+    box = (MARGIN, int(ch * 0.05) + _top_offset(cfg), cw - MARGIN, int(ch * 0.62))
+    rc = _theme_colors(cfg, canvas, box)
+    title_fill = _title_fill_color(accent, rc["text_color"])
 
     y = box[1]
     title_font, title_lines = fit_text(draw, cfg["title"], family_key, "bold", FONT_SIZES["title_medium"], CONTENT_WIDTH, 2)
-    y += draw_text_block(draw, (MARGIN, y), title_lines, title_font, rc["text_color"], rc["stroke_color"], stroke_width=3)
+    y += draw_text_block(draw, (MARGIN, y), title_lines, title_font, title_fill, rc["stroke_color"], stroke_width=3)
     y += 22
 
     bullet_font = get_font(family_key, "medium", FONT_SIZES["bullet"])
@@ -487,27 +651,37 @@ def _layout_benefits(draw, canvas, cfg, colors, accent, family_key):
 
 def _layout_use_case(draw, canvas, cfg, colors, accent, family_key):
     cw, ch = canvas.size
-    box = (MARGIN, int(ch * 0.58), cw - MARGIN, ch - 30)
-    rc = colors_for_region(canvas, box)
+    has_product = _has_product(cfg)
+    # Без товара сверху не нужно резервировать место под него (см. LAYOUT_DEFAULTS -
+    # у use_case товар обычно вверху, vertical_bias=0.30) - текст занимает весь холст.
+    top_ratio = 0.58 if has_product else 0.10
+    max_body_lines = 4 if has_product else 8
+    box = (MARGIN, int(ch * top_ratio) + _top_offset(cfg), cw - MARGIN, ch - 30)
+    rc = _theme_colors(cfg, canvas, box)
+    title_fill = _title_fill_color(accent, rc["text_color"])
 
     y = box[1]
     title_font, title_lines = fit_text(draw, cfg["title"], family_key, "bold", FONT_SIZES["title_medium"], CONTENT_WIDTH, 2)
-    y += draw_text_block(draw, (MARGIN, y), title_lines, title_font, rc["text_color"], rc["stroke_color"], stroke_width=3)
+    y += draw_text_block(draw, (MARGIN, y), title_lines, title_font, title_fill, rc["stroke_color"], stroke_width=3)
     y += 16
 
     body_font = get_font(family_key, "regular", FONT_SIZES["body"])
-    _, body_lines = fit_text(draw, cfg.get("text", ""), family_key, "regular", FONT_SIZES["body"], CONTENT_WIDTH, 4)
+    _, body_lines = fit_text(draw, cfg.get("text", ""), family_key, "regular", FONT_SIZES["body"], CONTENT_WIDTH, max_body_lines)
     draw_text_block(draw, (MARGIN, y), body_lines, body_font, rc["text_color"], rc["stroke_color"], stroke_width=2)
 
 
 def _layout_trust(draw, canvas, cfg, colors, accent, family_key):
     cw, ch = canvas.size
-    box = (MARGIN, int(ch * 0.40), cw - MARGIN, int(ch * 0.82))
-    rc = colors_for_region(canvas, box)
+    # Без товара сверху не нужно резервировать место под него (см. LAYOUT_DEFAULTS -
+    # у trust товар обычно маленький вверху, vertical_bias=0.20) - текст выше и просторнее.
+    top_ratio = 0.40 if _has_product(cfg) else 0.12
+    box = (MARGIN, int(ch * top_ratio) + _top_offset(cfg), cw - MARGIN, int(ch * 0.82))
+    rc = _theme_colors(cfg, canvas, box)
+    title_fill = _title_fill_color(accent, rc["text_color"])
 
     y = box[1]
     title_font, title_lines = fit_text(draw, cfg["title"], family_key, "bold", FONT_SIZES["title_medium"], CONTENT_WIDTH, 2)
-    y += draw_text_block(draw, (MARGIN, y), title_lines, title_font, rc["text_color"], rc["stroke_color"], stroke_width=3)
+    y += draw_text_block(draw, (MARGIN, y), title_lines, title_font, title_fill, rc["stroke_color"], stroke_width=3)
     y += 20
 
     bullet_font = get_font(family_key, "medium", FONT_SIZES["bullet"])
@@ -538,6 +712,37 @@ SLIDE_LAYOUTS = {
     "extra": _layout_extra,
 }
 
+# Логотип не должен доминировать в кадре: ограничиваем и по высоте (LOGO_MAX_HEIGHT_RATIO,
+# см. выше - используется и макетами для _top_offset), и по ширине (берётся более строгое
+# ограничение) - широкий логотип-вордмарк не должен растягиваться на всю ширину холста
+# (см. аналогичный фикс _scale_product в services/compositing.py). min(..., 1.0) -
+# маленький логотип не увеличиваем.
+LOGO_MAX_WIDTH_RATIO = 0.45
+
+
+def _paste_logo(canvas: Image.Image, logo_path: str) -> None:
+    """
+    Накладывает логотип бренда (PNG без фона - пользователь загружает его отдельно,
+    см. handlers/user.py) поверх готового слайда, сверху по центру. Вызывается
+    последним, после всего текста - логотип должен быть самым верхним слоем и не
+    может оказаться перекрыт текстовым блоком.
+    """
+    try:
+        logo = Image.open(logo_path).convert("RGBA")
+    except Exception as e:
+        logger.warning("Не удалось открыть логотип %s: %s", logo_path, e)
+        return
+
+    cw, ch = canvas.size
+    max_h = int(ch * LOGO_MAX_HEIGHT_RATIO)
+    max_w = int(cw * LOGO_MAX_WIDTH_RATIO)
+    scale = min(max_h / logo.height, max_w / logo.width, 1.0)
+    if scale < 1.0:
+        logo = logo.resize((max(1, int(logo.width * scale)), max(1, int(logo.height * scale))), Image.LANCZOS)
+
+    x = (cw - logo.width) // 2
+    canvas.paste(logo, (x, LOGO_MARGIN_TOP), logo)
+
 
 def apply_text_overlay(canvas: Image.Image, slide_config: dict, color_scheme: str = "") -> Image.Image:
     """
@@ -566,6 +771,11 @@ def apply_text_overlay(canvas: Image.Image, slide_config: dict, color_scheme: st
     layout_fn(draw, canvas, slide_config, {}, accent, family_key)
 
     result = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
+
+    logo_path = slide_config.get("logo_path")
+    if logo_path:
+        _paste_logo(result, logo_path)
+
     return result
 
 

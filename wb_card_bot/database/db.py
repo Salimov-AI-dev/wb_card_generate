@@ -98,11 +98,28 @@ CREATE TABLE IF NOT EXISTS referrals (
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
+-- Шаблон дизайна: шрифт + акцентный цвет + предпочитаемый стиль сцены (поверхность/
+-- свет/настроение), чтобы можно было делать новые карточки в уже понравившемся стиле.
+-- Количество слайдов и площадка НЕ сохраняются - их всегда спрашиваем заново
+-- (пользователь может каждый раз хотеть другое количество/площадку).
+CREATE TABLE IF NOT EXISTS design_templates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_tg_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    font_family_key TEXT NOT NULL,
+    accent_color_hex TEXT NOT NULL,
+    surface_description TEXT,
+    lighting TEXT,
+    mood TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE INDEX IF NOT EXISTS idx_generations_user ON generations(user_tg_id);
 CREATE INDEX IF NOT EXISTS idx_slides_generation ON slides(generation_id);
 CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_tg_id);
 CREATE INDEX IF NOT EXISTS idx_payments_status ON payments(status);
 CREATE INDEX IF NOT EXISTS idx_referrals_referrer ON referrals(referrer_tg_id);
+CREATE INDEX IF NOT EXISTS idx_design_templates_user ON design_templates(user_tg_id);
 """
 
 

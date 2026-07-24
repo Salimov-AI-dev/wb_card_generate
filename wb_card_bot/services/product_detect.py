@@ -1,6 +1,7 @@
 """Анализ товара по фото + генерация SEO-текстов через OpenRouter (vision LLM)."""
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any
 
@@ -98,13 +99,21 @@ STRICT_JSON_RETRY_SUFFIX = (
 )
 
 
-async def _call_openrouter(model: str, prompt: str, image_b64: str) -> str:
+async def _call_openrouter(model: str, prompt: str, image_b64: str, web_search: bool = False) -> str:
+    """
+    web_search=True - добавляет к модели суффикс ":online" (документированная фича
+    OpenRouter: https://openrouter.ai/docs/features/web-search). Перед ответом модель
+    делает реальный веб-поиск и получает результаты как часть контекста - используем
+    это, когда пользователь указал точное название/модель товара (user_hint), чтобы
+    характеристики брались из реального поиска, а не выдумывались моделью по памяти.
+    Стоит небольшую отдельную плату (~$0.005/запрос), поэтому включается не всегда.
+    """
     headers = {
         "Authorization": f"Bearer {config.OPENROUTER_API_KEY}",
         "Content-Type": "application/json",
     }
     payload = {
-        "model": model,
+        "model": f"{model}:online" if web_search else model,
         "temperature": config.OPENROUTER_TEMPERATURE,
         "max_tokens": config.OPENROUTER_MAX_TOKENS,
         "messages": [
@@ -158,11 +167,16 @@ def _build_user_hint_block(user_hint: str | None) -> str:
     return (
         f'\nПОЛЬЗОВАТЕЛЬ ТОЧНО УКАЗАЛ, ЧТО ЭТО ЗА ТОВАР: "{user_hint.strip()}"\n'
         "Это точные данные от продавца - используй ИМЕННО их как источник истины для "
-        "названия, модели и характеристик товара. НЕ пытайся угадывать другую модель "
+        "названия, модели и категории товара. НЕ пытайся угадывать другую модель "
         "или версию товара по фото и не заменяй эту информацию своим предположением, "
-        "даже если на фото товар кажется похожим на другую модель того же бренда. "
-        "Все характеристики (объём памяти, размер, цвет, комплектация и т.п.) должны "
-        "соответствовать ИМЕННО этому товару, а не тому, что показалось похожим по фото.\n"
+        "даже если на фото товар кажется похожим на другую модель того же бренда.\n"
+        "У тебя ЕСТЬ доступ к веб-поиску - ОБЯЗАТЕЛЬНО воспользуйся им, чтобы найти "
+        "актуальные технические характеристики именно этой модели (объём памяти, "
+        "размеры, материалы, комплектация и т.п.), и впиши в JSON только те цифры и "
+        "факты, которые реально нашёл в результатах поиска. Если по какой-то конкретной "
+        "характеристике поиск не дал точного ответа - НЕ выдумывай цифру и не пиши "
+        "приблизительно: сформулируй пункт обобщённо (например, через ключевое "
+        "преимущество без точной цифры) вместо того, чтобы указать неверное значение.\n"
     )
 
 
@@ -171,6 +185,9 @@ async def analyze_product(image_path: str, slide_count: int, user_hint: str | No
     Прогоняет изображение товара через fallback-цепочку моделей OpenRouter.
     user_hint - опциональное описание товара от пользователя (точное название/модель/
     характеристики), чтобы модель не угадывала их по фото (см. _build_user_hint_block).
+    Если user_hint задан, запрос идёт с включённым веб-поиском OpenRouter (":online") -
+    модель ищет реальные характеристики указанного товара вместо того, чтобы гадать
+    по памяти (актуально для новых моделей техники, которых модель может не знать).
     Возвращает (результат_анализа, имя_использованной_модели).
     Бросает ProductDetectError, если ни одна модель не справилась.
     """
@@ -178,6 +195,7 @@ async def analyze_product(image_path: str, slide_count: int, user_hint: str | No
     prompt = ANALYSIS_PROMPT_TEMPLATE.format(
         slide_count=slide_count, user_hint_block=_build_user_hint_block(user_hint)
     )
+    web_search = bool(user_hint and user_hint.strip())
 
     last_error: Exception | None = None
 
@@ -185,10 +203,12 @@ async def analyze_product(image_path: str, slide_count: int, user_hint: str | No
         current_prompt = prompt
         for attempt in range(config.OPENROUTER_MAX_JSON_RETRIES + 1):
             try:
-                raw_text = await _call_openrouter(model, current_prompt, image_b64)
+                raw_text = await _call_openrouter(model, current_prompt, image_b64, web_search=web_search)
                 result = extract_json_from_text(raw_text)
                 result = _postprocess(result)
-                logger.info("Анализ товара успешно выполнен моделью %s", model)
+                logger.info(
+                    "Анализ товара успешно выполнен моделью %s (веб-поиск: %s)", model, web_search
+                )
                 return result, model
             except (ValueError, KeyError) as e:
                 # Невалидный JSON или неожиданная структура ответа - повторяем с той же моделью
@@ -301,3 +321,59 @@ async def generate_extra_slides_content(product_name: str, category: str, count:
 
     logger.error("Не удалось сгенерировать доп. слайды: %s", last_error)
     return [{"title": f"Дополнительно {i + 1}", "items": []} for i in range(count)]
+
+
+REGENERATE_SLIDE_PROMPT_TEMPLATE = """Ты - копирайтер маркетплейса, пишешь текст для слайда карточки товара "{product_name}" (категория: {category}).
+
+Тип слайда: {slide_type}
+Текущий текст на этом слайде (JSON): {current_json}
+
+Перепиши текст для этого слайда: сохрани фактическую суть (никаких новых цифр и характеристик не выдумывай),
+но сформулируй ПО-ДРУГОМУ - другая структура фразы, другие слова, чем сейчас. Не используй капс.
+Эмодзи - только если они были в текущем тексте.
+
+Верни СТРОГО JSON с ТЕМИ ЖЕ ключами, что и в текущем тексте выше (только теми, что не null/не отсутствуют),
+без markdown-обёртки и без пояснений.
+"""
+
+
+async def regenerate_slide_content(product_name: str, category: str, slide_type: str, current: dict) -> dict:
+    """
+    Просит модель переписать текст конкретного слайда по-другому (другая формулировка
+    того же смысла), сохранив тип полей. Используется кнопкой "Перегенерировать текст"
+    (handlers/user.py) - бесплатная правка (как и editfield), лимитирована max_slide_text_edits.
+    """
+    fields = {k: v for k, v in current.items() if k in ("title", "subtitle", "badge", "items", "text", "cta") and v}
+    prompt = REGENERATE_SLIDE_PROMPT_TEMPLATE.format(
+        product_name=product_name or "товар",
+        category=category or "",
+        slide_type=slide_type,
+        current_json=json.dumps(fields, ensure_ascii=False),
+    )
+
+    last_error: Exception | None = None
+    for model in config.OPENROUTER_MODELS:
+        try:
+            headers = {
+                "Authorization": f"Bearer {config.OPENROUTER_API_KEY}",
+                "Content-Type": "application/json",
+            }
+            payload = {
+                "model": model,
+                "temperature": 0.8,  # выше обычного - нужна другая формулировка, а не почти та же самая
+                "max_tokens": config.OPENROUTER_MAX_TOKENS,
+                "messages": [{"role": "user", "content": prompt}],
+            }
+            async with new_client(config.OPENROUTER_TIMEOUT) as client:
+                response = await client.post(config.OPENROUTER_URL, headers=headers, json=payload)
+                response.raise_for_status()
+                data = response.json()
+                text = data["choices"][0]["message"]["content"]
+                result = extract_json_from_text(text)
+                return {k: v for k, v in result.items() if k in fields}
+        except Exception as e:
+            logger.warning("Модель %s не смогла перегенерировать текст слайда: %s", model, e)
+            last_error = e
+            continue
+
+    raise ProductDetectError("Не удалось перегенерировать текст слайда. Попробуй позже.") from last_error
